@@ -118,12 +118,17 @@ export function freshSave(): Save {
   };
 }
 
+// Последният прочетен/успешно записан локален snapshot. undefined = не знаем.
+let seenRaw: string | null | undefined;
 export let S: Save = load();
+const signature = () => JSON.stringify({ ...S, last: 0 });
+let seenState = signature();
 
 function load(): Save {
   if (VISIT) return freshSave();
   try {
     const raw = localStorage.getItem(KEY);
+    seenRaw = raw;
     if (raw) {
       const s = JSON.parse(raw) as Save;
       if (s && s.v === 1) { const f = freshSave(); return { ...f, ...s, stats: { ...f.stats, ...s.stats } }; }
@@ -141,23 +146,49 @@ export function freezeSave() {
   frozen = true;
   clearTimeout(saveTimer);
 }
+// Не презаписваме чужд по-нов snapshot само заради затваряне на стар
+// непроменен таб (или изтекъл таймер без локална промяна). Не сливаме
+// действителни конкурентни редакции и не променяме облачните версии.
+function staleUnchanged() {
+  try {
+    return seenRaw !== undefined && localStorage.getItem(KEY) !== seenRaw && signature() === seenState;
+  } catch {
+    return false;
+  }
+}
 export function save(immediate = false) {
   if (VISIT || frozen) return;
   saveCount++;
   S.last = now();
   const write = () => {
     try {
-      localStorage.setItem(KEY, JSON.stringify(S));
+      const raw = JSON.stringify(S);
+      localStorage.setItem(KEY, raw);
+      seenRaw = raw;
+      seenState = signature();
     } catch (e) {
       console.warn('save', e);
     }
   };
-  if (immediate) return write();
   clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(write, 400);
+  saveTimer = 0;
+  if (immediate) return write();
+  saveTimer = window.setTimeout(() => {
+    saveTimer = 0;
+    if (!staleUnchanged()) write();
+  }, 400);
 }
-addEventListener('beforeunload', () => save(true));
-document.addEventListener('visibilitychange', () => document.hidden && save(true));
+function flushOnExit() {
+  if (VISIT || frozen) return;
+  if (staleUnchanged()) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+    return;
+  }
+  save(true);
+}
+addEventListener('beforeunload', flushOnExit);
+document.addEventListener('visibilitychange', () => document.hidden && flushOnExit());
 
 /** Подменя цялата игра (при гостуване или при сваляне от облака). */
 export function setS(next: Save) {
@@ -171,7 +202,11 @@ export function writeSave(s: Save) {
 
 export function resetSave() {
   localStorage.removeItem(KEY);
+  clearTimeout(saveTimer);
+  saveTimer = 0;
   S = freshSave();
+  seenRaw = null;
+  seenState = signature();
 }
 
 // ---------- склад ----------
